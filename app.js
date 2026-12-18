@@ -1,27 +1,25 @@
 
 "use strict";
 
-// ==========================================
-// CALCBROWSER HOST
-// Web Serial + webpage conversion + transfer
-// ==========================================
+// ============================================
+// CALCBROWSER HOST - WORKING CDC SERIAL CLIENT
+// ============================================
 
 const $ = id => document.getElementById(id);
 
-let serialPort = null;
-let serialReader = null;
-let serialWriter = null;
-let keepReading = false;
+const DEFAULT_RELAY =
+    "https://calcbrowser-relay.kingbob6188.workers.dev";
+
+let port = null;
+let reader = null;
+let readTask = null;
 let connected = false;
+let stopping = false;
 let currentPage = null;
 
-// ------------------------------------------
-// LOGGING AND STATUS
-// ------------------------------------------
-
 function log(message) {
-    const area = $("log");
     const line = `[${new Date().toLocaleTimeString()}] ${message}`;
+    const area = $("log");
 
     if (area) {
         area.textContent += line + "\n";
@@ -31,43 +29,68 @@ function log(message) {
     console.log(line);
 }
 
-function setUsbStatus(message) {
+function status(message) {
     if ($("usb-status")) $("usb-status").textContent = message;
 }
 
-function setPageStatus(message) {
+function pageStatus(message) {
     if ($("page-status")) $("page-status").textContent = message;
 }
 
-function setConnectionUI(value) {
-    connected = value;
+function updateConnectionUI() {
+    if ($("connect-usb")) $("connect-usb").disabled = connected;
+    if ($("disconnect-usb")) $("disconnect-usb").disabled = !connected;
 
-    if ($("connect-usb")) $("connect-usb").disabled = value;
-    if ($("disconnect-usb")) $("disconnect-usb").disabled = !value;
-    if ($("send-page-to-calculator"))
-        $("send-page-to-calculator").disabled = !value || !currentPage;
+    if ($("send-test-message")) {
+        $("send-test-message").disabled = !connected;
+    }
 
-    if ($("send-test-message"))
-        $("send-test-message").disabled = !value;
-
-    setUsbStatus(value ? "Connected." : "Disconnected.");
+    if ($("send-page-to-calculator")) {
+        $("send-page-to-calculator").disabled =
+            !connected || !currentPage;
+    }
 }
 
-// ------------------------------------------
-// USB SERIAL CONNECTION
-// ------------------------------------------
+function showReceived(text) {
+    let output = $("serial-received");
+
+    if (!output) {
+        output = document.createElement("pre");
+        output.id = "serial-received";
+        output.style.cssText =
+            "white-space:pre-wrap;overflow-wrap:anywhere;" +
+            "padding:10px;border:1px solid #888;margin-top:10px;";
+
+        ($("log")?.parentElement || document.body).appendChild(output);
+    }
+
+    output.textContent += text;
+}
+
+function bytesToHex(bytes) {
+    return Array.from(bytes)
+        .map(b => b.toString(16).padStart(2, "0"))
+        .join(" ").toUpperCase();
+}
+
+// ============================================
+// USB CONNECTION
+// ============================================
 
 async function connectUsb() {
     if (!("serial" in navigator)) {
-        setUsbStatus("Web Serial unavailable. Use Chrome or Edge.");
-        log("Web Serial is unavailable.");
+        status("Web Serial unavailable. Use Chrome or Edge over HTTPS.");
+        log("ERROR: Web Serial is unavailable.");
         return;
     }
 
     try {
-        serialPort = await navigator.serial.requestPort();
+        status("Choose the calculator's serial port...");
+        log("Opening serial port selector.");
 
-        await serialPort.open({
+        port = await navigator.serial.requestPort();
+
+        await port.open({
             baudRate: 115200,
             dataBits: 8,
             stopBits: 1,
@@ -75,276 +98,292 @@ async function connectUsb() {
             flowControl: "none"
         });
 
-        if (!serialPort.readable || !serialPort.writable) {
-            throw new Error("Serial port has no readable/writable stream.");
+        if (!port.readable || !port.writable) {
+            throw new Error("The selected port has no readable or writable stream.");
         }
 
-        serialWriter = serialPort.writable.getWriter();
+        connected = true;
+        stopping = false;
 
-        keepReading = true;
-        setConnectionUI(true);
+        updateConnectionUI();
 
-        log("USB serial connection opened.");
-        log("Listening for calculator data.");
+        let info = {};
+        try {
+            info = port.getInfo();
+        } catch {}
 
-        readSerialLoop();
+        if ($("usb-name")) {
+            $("usb-name").textContent =
+                info.usbVendorId
+                    ? `USB device ${info.usbVendorId}:${info.usbProductId}`
+                    : "Serial device connected";
+        }
+
+        status("Connected. Listening for calculator data.");
+        log("Serial connection opened at 115200 baud.");
+
+        readTask = readSerialLoop();
 
     } catch (error) {
         log("CONNECT ERROR: " + error.message);
 
-        serialPort = null;
-        serialWriter = null;
-        setConnectionUI(false);
+        if (port) {
+            try {
+                await port.close();
+            } catch {}
+        }
+
+        port = null;
+        connected = false;
+        updateConnectionUI();
+        status("Connection failed or cancelled.");
     }
 }
 
 async function readSerialLoop() {
-    if (!serialPort || !serialPort.readable) return;
-
-    serialReader = serialPort.readable.getReader();
+    if (!port || !port.readable) return;
 
     try {
-        while (keepReading) {
-            const result = await serialReader.read();
+        reader = port.readable.getReader();
+        log("Calculator receive listener started.");
+
+        while (!stopping) {
+            const result = await reader.read();
 
             if (result.done) break;
 
-            if (result.value) {
+            if (result.value && result.value.length) {
                 const text = new TextDecoder().decode(result.value);
-                log("CALCULATOR RX: " + text);
+
+                showReceived(text);
+                log(
+                    "RX " + result.value.length +
+                    " bytes: " + bytesToHex(result.value)
+                );
             }
         }
+
     } catch (error) {
-        if (keepReading) {
-            log("READ ERROR: " + error.message);
+        if (!stopping) {
+            log("RECEIVE ERROR: " + error.message);
         }
     } finally {
         try {
-            serialReader.releaseLock();
+            reader?.releaseLock();
         } catch {}
 
-        serialReader = null;
+        reader = null;
     }
 }
 
 async function disconnectUsb() {
-    keepReading = false;
+    stopping = true;
 
     try {
-        if (serialReader) await serialReader.cancel();
+        if (reader) await reader.cancel();
     } catch {}
 
     try {
-        if (serialWriter) serialWriter.releaseLock();
+        if (readTask) await readTask;
     } catch {}
 
-    serialReader = null;
-    serialWriter = null;
-
     try {
-        if (serialPort) await serialPort.close();
+        if (port) await port.close();
     } catch (error) {
-        log("CLOSE NOTE: " + error.message);
+        log("Close note: " + error.message);
     }
 
-    serialPort = null;
-    setConnectionUI(false);
+    port = null;
+    reader = null;
+    readTask = null;
+    connected = false;
 
-    log("Disconnected.");
+    updateConnectionUI();
+
+    if ($("usb-name")) $("usb-name").textContent = "—";
+
+    status("Disconnected.");
+    log("Calculator disconnected.");
 }
 
-// ------------------------------------------
-// SEND TEST MESSAGE
-// ------------------------------------------
+// ============================================
+// SEND DATA
+// ============================================
 
-async function sendTestMessage() {
-    if (!serialWriter || !connected) {
-        log("Connect calculator first.");
-        return;
+async function sendBytes(bytes) {
+    if (!connected || !port || !port.writable) {
+        log("SEND ERROR: Connect the calculator first.");
+        return false;
     }
 
+    let writer = null;
+
     try {
-        await serialWriter.write(
-            new TextEncoder().encode("HELLO CALCBROWSER\r\n")
+        writer = port.writable.getWriter();
+
+        await writer.write(bytes);
+
+        log(
+            "TX " + bytes.length +
+            " bytes: " + bytesToHex(bytes)
         );
 
-        log("Test message transmitted.");
+        return true;
+
     } catch (error) {
-        log("TEST ERROR: " + error.message);
+        log("SEND ERROR: " + error.message);
+        return false;
+
+    } finally {
+        try {
+            writer?.releaseLock();
+        } catch {}
     }
 }
 
-// ------------------------------------------
-// WEBPAGE CONVERSION SERVICE
-// ------------------------------------------
+// This matches the calculator's current C parser:
+// TEXT: starts receiving
+// LINKS: ends receiving
 
-async function fetchPage(url) {
-    const relay = $("relay-url")?.value.trim();
+async function sendPacket(title, url, text, links) {
+    const packet =
+        "CALCBROWSER-PAGE/1\n" +
+        "TITLE:" + title + "\n" +
+        "URL:" + url + "\n" +
+        "TEXT:\n" +
+        text + "\n" +
+        "LINKS:\n" +
+        links + "\n" +
+        "END\n";
 
-    if (!relay) {
-        setPageStatus("Enter a service URL.");
+    const bytes = new TextEncoder().encode(packet);
+
+    log("Sending webpage packet...");
+    log("Packet size: " + bytes.length + " bytes.");
+
+    return await sendBytes(bytes);
+}
+
+async function sendTestMessage() {
+    log("Sending receiver-compatible test packet.");
+
+    const success = await sendPacket(
+        "CALCBROWSER TEST",
+        "local://test",
+        "HELLO FROM CALCBROWSER!\n" +
+        "If you can read this, USB reception works.",
+        ""
+    );
+
+    if (success) {
+        log("Test packet written. Check the calculator.");
+    }
+}
+
+async function sendPageToCalculator() {
+    if (!currentPage) {
+        log("No webpage loaded yet.");
         return;
     }
 
+    const success = await sendPacket(
+        currentPage.title,
+        currentPage.url,
+        currentPage.text,
+        currentPage.links
+    );
+
+    if (success) {
+        log("Page transfer finished on host.");
+        log("Check calculator for its received-page message.");
+    }
+}
+
+// ============================================
+// INTERNET / WEBPAGE FETCHING
+// ============================================
+
+async function fetchPage(url) {
+    const relay =
+        $("relay-url")?.value.trim() || DEFAULT_RELAY;
+
+    if ($("relay-url") && !$("relay-url").value.trim()) {
+        $("relay-url").value = DEFAULT_RELAY;
+    }
+
     try {
-        setPageStatus("Loading webpage...");
+        pageStatus("Loading webpage...");
         log("Fetching: " + url);
 
-        const endpoint = relay.replace(/\/+$/, "") +
-            "?url=" + encodeURIComponent(url);
-
-        const response = await fetch(endpoint);
+        const response = await fetch(
+            relay + "?url=" + encodeURIComponent(url)
+        );
 
         if (!response.ok) {
-            throw new Error("HTTP " + response.status);
+            throw new Error("Relay returned HTTP " + response.status);
         }
 
         const data = await response.json();
 
         if (typeof data.text !== "string") {
-            throw new Error("Page text missing from response.");
+            throw new Error("Relay response did not contain page text.");
         }
 
+        const links = Array.isArray(data.links)
+            ? data.links.map(link => {
+                if (typeof link === "string") return link;
+
+                return (link.title || "Link") +
+                    " — " + (link.url || "");
+            }).join("\n")
+            : "";
+
         currentPage = {
-            title: String(data.title || url),
-            url: String(data.url || url),
+            title: data.title || url,
+            url,
             text: data.text,
-            links: Array.isArray(data.links) ? data.links : []
+            links
         };
 
         if ($("page-title")) {
-            $("page-title").value = currentPage.title;
+            $("page-title").textContent = currentPage.title;
         }
 
         if ($("page-text")) {
-            $("page-text").value = currentPage.text;
+            $("page-text").textContent = currentPage.text;
         }
 
         if ($("page-links")) {
-            $("page-links").value = currentPage.links.map(link => {
-                if (typeof link === "string") return link;
-                return `${link.title || link.text || "Link"} | ${link.url || ""}`;
-            }).join("\n");
+            $("page-links").textContent = links;
         }
 
-        if ($("copy-page")) $("copy-page").disabled = false;
-        if ($("download-page")) $("download-page").disabled = false;
+        pageStatus("Page loaded successfully.");
+        log("Webpage loaded on host.");
 
-        if ($("send-page-to-calculator")) {
-            $("send-page-to-calculator").disabled = !connected;
-        }
-
-        setPageStatus("Webpage loaded successfully.");
-        log("Webpage loaded successfully.");
+        updateConnectionUI();
 
     } catch (error) {
-        setPageStatus("Page loading failed.");
+        pageStatus("Page loading failed.");
         log("PAGE ERROR: " + error.message);
     }
 }
 
-// ------------------------------------------
-// SEND WEBPAGE TO CALCULATOR
-// Uses the packet format expected by main.c
-// ------------------------------------------
-
-async function sendPageToCalculator() {
-    if (!connected || !serialWriter) {
-        log("Connect calculator before sending.");
-        return;
-    }
-
-    if (!currentPage) {
-        log("No webpage loaded.");
-        return;
-    }
-
-    const content = currentPage.text
-        .replace(/\r/g, "")
-        .trim();
-
-    if (!content) {
-        log("Webpage has no text.");
-        return;
-    }
-
-    // Keep individual lines below the calculator's
-    // 256-character line buffer.
-    const wrappedText = content
-        .split("\n")
-        .flatMap(line => {
-            const chunks = [];
-
-            while (line.length > 200) {
-                chunks.push(line.slice(0, 200));
-                line = line.slice(200);
-            }
-
-            chunks.push(line);
-            return chunks;
-        })
-        .join("\r\n");
-
-    const packet = [
-        "CALCBROWSER-PAGE/1",
-        "TITLE:" + currentPage.title,
-        "URL:" + currentPage.url,
-        "TEXT:",
-        wrappedText,
-        "LINKS:",
-        "END",
-        ""
-    ].join("\r\n");
-
-    try {
-        const bytes = new TextEncoder().encode(packet);
-
-        log("Sending webpage packet: " + bytes.length + " bytes.");
-
-        const chunkSize = 128;
-
-        for (let i = 0; i < bytes.length; i += chunkSize) {
-            const chunk = bytes.slice(i, i + chunkSize);
-            await serialWriter.write(chunk);
-        }
-
-        log("Transfer finished.");
-        log("Waiting for calculator confirmation.");
-
-    } catch (error) {
-        log("TRANSFER ERROR: " + error.message);
-    }
-}
-
-// ------------------------------------------
+// ============================================
 // INTERFACE SETUP
-// ------------------------------------------
+// ============================================
 
-function addExtraButtons() {
-    const connectButton = $("connect-usb");
-    const disconnectButton = $("disconnect-usb");
-
-    if (connectButton) {
-        connectButton.textContent = "Connect Calculator";
-    }
-
-    if (disconnectButton) {
-        disconnectButton.textContent = "Disconnect";
-        disconnectButton.disabled = true;
-    }
-
-    if (! $("send-test-message")) {
-        const anchor = disconnectButton?.parentElement ||
-            connectButton?.parentElement;
+function addSendButtons() {
+    if (!$("send-test-message")) {
+        const anchor =
+            $("disconnect-usb")?.parentElement ||
+            $("connect-usb")?.parentElement;
 
         if (anchor) {
             const button = document.createElement("button");
-
             button.id = "send-test-message";
-            button.textContent = "Send HELLO test";
-            button.disabled = true;
+            button.textContent = "Send receiver test";
+            button.type = "button";
             button.addEventListener("click", sendTestMessage);
-
             anchor.appendChild(button);
         }
     }
@@ -354,23 +393,17 @@ function addExtraButtons() {
 
         if (anchor) {
             const button = document.createElement("button");
-
             button.id = "send-page-to-calculator";
             button.textContent = "Send page to calculator";
-            button.disabled = true;
+            button.type = "button";
             button.addEventListener("click", sendPageToCalculator);
-
             anchor.appendChild(button);
         }
     }
 }
 
-// ------------------------------------------
-// INITIALIZATION
-// ------------------------------------------
-
 function setup() {
-    addExtraButtons();
+    addSendButtons();
 
     $("connect-usb")?.addEventListener("click", connectUsb);
     $("disconnect-usb")?.addEventListener("click", disconnectUsb);
@@ -380,20 +413,12 @@ function setup() {
 
         const query = $("query")?.value.trim();
 
-        if (!query) return;
-
-        let url;
-
-        if (/^https?:\/\//i.test(query)) {
-            url = query;
-        } else if (/^[\w.-]+\.[a-z]{2,}(\/.*)?$/i.test(query)) {
-            url = "https://" + query;
-        } else {
-            url = "https://www.google.com/search?q=" +
-                encodeURIComponent(query);
+        if (query) {
+            fetchPage(
+                "https://www.google.com/search?q=" +
+                encodeURIComponent(query)
+            );
         }
-
-        fetchPage(url);
     });
 
     $("open-google")?.addEventListener("click", () => {
@@ -401,27 +426,31 @@ function setup() {
     });
 
     $("save-relay")?.addEventListener("click", () => {
-        log("Relay service configured.");
+        if ($("relay-url") && !$("relay-url").value.trim()) {
+            $("relay-url").value = DEFAULT_RELAY;
+        }
+
+        log("Relay URL configured.");
+    });
+
+    $("clear-log")?.addEventListener("click", () => {
+        if ($("log")) $("log").textContent = "";
     });
 
     $("copy-page")?.addEventListener("click", async () => {
         try {
             await navigator.clipboard.writeText(
-                $("page-text")?.value || ""
+                $("page-text")?.textContent || ""
             );
-
             log("Page text copied.");
         } catch (error) {
-            log("COPY ERROR: " + error.message);
+            log("Copy error: " + error.message);
         }
     });
 
     $("download-page")?.addEventListener("click", () => {
-        const content = $("page-text")?.value || "";
-        const blob = new Blob([content], {
-            type: "text/plain"
-        });
-
+        const content = $("page-text")?.textContent || "";
+        const blob = new Blob([content], { type: "text/plain" });
         const url = URL.createObjectURL(blob);
         const link = document.createElement("a");
 
@@ -430,11 +459,6 @@ function setup() {
         link.click();
 
         URL.revokeObjectURL(url);
-        log("Page download started.");
-    });
-
-    $("clear-log")?.addEventListener("click", () => {
-        if ($("log")) $("log").textContent = "";
     });
 
     if ($("usb-support")) {
@@ -442,17 +466,23 @@ function setup() {
             "Web Serial available: " + ("serial" in navigator);
     }
 
-    setConnectionUI(false);
-
-    log("CALCBROWSER HOST ready.");
-
-    if ("serial" in navigator) {
-        log("Web Serial available.");
-    } else {
-        log("Web Serial unavailable. Use Chrome or Edge.");
+    if ($("relay-url") && !$("relay-url").value.trim()) {
+        $("relay-url").value = DEFAULT_RELAY;
     }
 
-    log("Relay service configured.");
+    if ($("connect-usb")) {
+        $("connect-usb").textContent = "Connect Calculator";
+    }
+
+    updateConnectionUI();
+
+    status(
+        "Ready. Connect the calculator to begin."
+    );
+
+    log("CALCBROWSER HOST ready.");
+    log("Web Serial: " + ("serial" in navigator));
+    log("Relay: " + DEFAULT_RELAY);
 }
 
 window.CALCBROWSER = {
@@ -460,7 +490,7 @@ window.CALCBROWSER = {
     disconnect: disconnectUsb,
     sendTest: sendTestMessage,
     sendPage: sendPageToCalculator,
-    fetchPage: fetchPage
+    fetchPage
 };
 
 if (document.readyState === "loading") {
