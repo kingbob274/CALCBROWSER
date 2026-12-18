@@ -40,7 +40,6 @@ let currentPage = null;
 function log(message) {
     const area = $("log");
     const time = new Date().toLocaleTimeString();
-
     const line = `[${time}] ${message}`;
 
     console.log(line);
@@ -273,7 +272,7 @@ async function usbSend(bytes) {
 }
 
 // =========================================
-// USB RECEIVE
+// USB RECEIVE — WITH 5 SECOND TIMEOUT
 // =========================================
 
 async function usbReceive(length = 64) {
@@ -285,38 +284,69 @@ async function usbReceive(length = 64) {
         throw new Error("Bulk IN endpoint unavailable.");
     }
 
-    const result = await device.transferIn(
-        usbEndpoints.input.endpointNumber,
-        length
-    );
+    const endpoint = usbEndpoints.input.endpointNumber;
 
-    log("USB IN status: " + result.status);
+    log("Waiting for USB IN endpoint " + endpoint + "...");
 
-    if (result.status !== "ok") {
-        throw new Error("USB IN failed: " + result.status);
+    let timeoutId = null;
+
+    try {
+        const result = await Promise.race([
+            device.transferIn(endpoint, length),
+            new Promise((_, reject) => {
+                timeoutId = setTimeout(() => {
+                    reject(new Error("USB IN timed out after 5000ms."));
+                }, 5000);
+            })
+        ]);
+
+        if (timeoutId !== null) {
+            clearTimeout(timeoutId);
+            timeoutId = null;
+        }
+
+        log("USB IN status: " + result.status);
+
+        if (result.status !== "ok") {
+            throw new Error("USB IN failed: " + result.status);
+        }
+
+        if (!result.data) {
+            throw new Error("USB returned no data buffer.");
+        }
+
+        const bytes = new Uint8Array(
+            result.data.buffer,
+            result.data.byteOffset,
+            result.data.byteLength
+        );
+
+        lastUSBResponse = bytes;
+
+        log("USB RAW RESPONSE (" + bytes.length + " bytes):");
+        log(toHex(bytes));
+
+        if (bytes.length >= 4) {
+            log("First four bytes interpreted as length: " +
+                read32BE(bytes));
+        }
+
+        return bytes;
+
+    } catch (error) {
+        if (timeoutId !== null) {
+            clearTimeout(timeoutId);
+        }
+
+        log("USB RECEIVE ERROR: " + error.message);
+
+        if (error.message.includes("timed out")) {
+            log("The timed-out USB read may still be pending in the browser.");
+            log("Do not immediately retry. Disconnect the calculator, reconnect it, and try again.");
+        }
+
+        throw error;
     }
-
-    if (!result.data) {
-        throw new Error("USB returned no data buffer.");
-    }
-
-    const bytes = new Uint8Array(
-        result.data.buffer,
-        result.data.byteOffset,
-        result.data.byteLength
-    );
-
-    lastUSBResponse = bytes;
-
-    log("USB RAW RESPONSE (" + bytes.length + " bytes):");
-    log(toHex(bytes));
-
-    if (bytes.length >= 4) {
-        log("First four bytes interpreted as length: " +
-            read32BE(bytes));
-    }
-
-    return bytes;
 }
 
 // =========================================
@@ -507,6 +537,7 @@ if (navigator.usb) {
     navigator.usb.addEventListener("disconnect", event => {
         if (device && event.device === device) {
             log("Calculator USB cable disconnected.");
+
             device = null;
             usbConnected = false;
             interfaceClaimed = false;
@@ -755,10 +786,9 @@ function setup() {
         disconnectUSB();
     });
 
-    // Add a reconnect button without changing index.html.
     const connectButton = $("connect-usb");
 
-    if (connectButton && ! $("reconnect-usb")) {
+    if (connectButton && !$("reconnect-usb")) {
         const reconnectButton = document.createElement("button");
 
         reconnectButton.id = "reconnect-usb";
