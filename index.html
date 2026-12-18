@@ -1,0 +1,74 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CALCBROWSER HOST</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>CALCBROWSER HOST</h1>
+    <p>TI-84 Plus CE USB host and webpage converter</p>
+  </header>
+
+  <main>
+    <section>
+      <h2>1. Calculator connection</h2>
+      <p id="usb-support">Checking Web Serial support...</p>
+      <button id="connect-usb">Connect calculator</button>
+      <button id="disconnect-usb" disabled>Disconnect</button>
+      <p><strong>Status:</strong> <span id="usb-status">Not connected</span></p>
+      <p><strong>Device:</strong> <span id="usb-name">—</span></p>
+      <details>
+        <summary>USB interface diagnostics</summary>
+        <pre id="usb-details">No device selected.</pre>
+      </details>
+      <p class="note">The calculator must expose a compatible CDC serial interface before Web Serial can communicate with it.</p>
+    </section>
+
+    <section>
+      <h2>2. Internet / page service</h2>
+      <label for="relay-url">Page-conversion service URL</label>
+      <input id="relay-url" type="url" placeholder="https://your-service.example/page">
+      <button id="save-relay">Use service</button>
+      <p class="note">The service fetches webpages and returns simplified JSON for the calculator.</p>
+      <p><strong>Service status:</strong> <span id="relay-status">Not tested</span></p>
+    </section>
+
+    <section>
+      <h2>3. Search / open a page</h2>
+      <form id="search-form">
+        <label for="query">Search terms or full URL</label>
+        <input id="query" type="text" placeholder="Search Google or enter https://example.com">
+        <button type="submit">Fetch page</button>
+        <button type="button" id="open-google">Open Google in new tab</button>
+      </form>
+      <p id="page-status">No page loaded.</p>
+      <label for="page-title">Page title</label>
+      <input id="page-title" type="text" readonly>
+      <label for="page-text">Simplified page text</label>
+      <textarea id="page-text" rows="14" readonly placeholder="Converted page text will appear here."></textarea>
+      <label for="page-links">Links (text and URL)</label>
+      <textarea id="page-links" rows="6" readonly placeholder="Links will appear here."></textarea>
+      <button id="copy-page" disabled>Copy page text</button>
+      <button id="download-page" disabled>Download page data</button>
+    </section>
+
+    <section>
+      <h2>4. Calculator data packet</h2>
+      <p>Preview of the text packet sent to the calculator.</p>
+      <textarea id="packet" rows="10" readonly></textarea>
+      <button id="copy-packet" disabled>Copy packet</button>
+    </section>
+
+    <section>
+      <h2>5. Diagnostics</h2>
+      <pre id="log" aria-live="polite">CALCBROWSER HOST ready.</pre>
+      <button id="clear-log">Clear log</button>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

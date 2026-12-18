@@ -1,0 +1,97 @@
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 16px;
+  color: #111;
+  background: #fff;
+  font: 14px/1.45 Arial, Helvetica, sans-serif;
+}
+
+header, main {
+  max-width: 900px;
+  margin: 0 auto;
+}
+
+h1 {
+  margin: 0 0 4px;
+  font-size: 22px;
+}
+
+header p {
+  margin: 0 0 18px;
+  color: #444;
+}
+
+section {
+  border: 1px solid #bbb;
+  padding: 12px;
+  margin: 0 0 14px;
+}
+
+h2 {
+  margin: 0 0 10px;
+  font-size: 17px;
+}
+
+label {
+  display: block;
+  margin: 10px 0 4px;
+  font-weight: bold;
+}
+
+input, textarea {
+  display: block;
+  width: 100%;
+  padding: 7px;
+  border: 1px solid #888;
+  border-radius: 2px;
+  background: #fff;
+  color: #111;
+  font: inherit;
+}
+
+textarea {
+  resize: vertical;
+  font-family: Consolas, monospace;
+}
+
+button {
+  margin: 8px 6px 0 0;
+  padding: 7px 11px;
+  border: 1px solid #777;
+  border-radius: 2px;
+  color: #111;
+  background: #eee;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:disabled {
+  color: #777;
+  cursor: not-allowed;
+}
+
+button:focus, input:focus, textarea:focus {
+  outline: 2px solid #245da8;
+  outline-offset: 1px;
+}
+
+pre {
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 8px;
+  border: 1px solid #ccc;
+  background: #f6f6f6;
+}
+
+.note {
+  color: #444;
+  font-size: 13px;
+}
+
+summary {
+  cursor: pointer;
+}
