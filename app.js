@@ -1,43 +1,57 @@
 
 "use strict";
 
-// ==========================================
-// CALCBROWSER HOST
-// TI-84 Plus CE - WebUSB
-// USB ID: 0451:E008
-// Interface: 0
-// Bulk OUT: 2
-// Bulk IN: 1
-// ==========================================
+/* =========================================
+   CALCBROWSER HOST
+   TI-84 Plus CE / WebUSB
+   Vendor: 0451
+   Product: E008
+   ========================================= */
 
 const $ = id => document.getElementById(id);
 
+const CONFIG = {
+    vendorId: 0x0451,
+    productId: 0xE008,
+    interfaceNumber: 0,
+    relay: "https://calcbrowser-relay.kingbob6188.workers.dev",
+    bufferRequest: new Uint8Array([
+        0x00, 0x00, 0x00, 0x04,
+        0x01, 0x00, 0x00, 0x04, 0x00
+    ])
+};
+
 let device = null;
-let connected = false;
+let usbEndpoints = {
+    input: null,
+    output: null
+};
+
+let usbConnected = false;
 let interfaceClaimed = false;
-let bufferSize = 0;
+let bufferNegotiationAttempted = false;
+let lastUSBResponse = null;
 let currentPage = null;
 
-const DEFAULT_RELAY =
-    "https://calcbrowser-relay.kingbob6188.workers.dev";
-
-// ==========================================
+// =========================================
 // LOGGING
-// ==========================================
+// =========================================
 
 function log(message) {
     const area = $("log");
     const time = new Date().toLocaleTimeString();
 
+    const line = `[${time}] ${message}`;
+
+    console.log(line);
+
     if (area) {
-        area.textContent += `[${time}] ${message}\n`;
+        area.textContent += line + "\n";
         area.scrollTop = area.scrollHeight;
     }
-
-    console.log("[CALCBROWSER]", message);
 }
 
-function setUsbStatus(message) {
+function setUSBStatus(message) {
     if ($("usb-status")) {
         $("usb-status").textContent = message;
     }
@@ -49,13 +63,14 @@ function setPageStatus(message) {
     }
 }
 
-function hex(bytes) {
+function toHex(bytes) {
     return Array.from(bytes)
-        .map(b => b.toString(16).padStart(2, "0"))
-        .join(" ").toUpperCase();
+        .map(value => value.toString(16).padStart(2, "0"))
+        .join(" ")
+        .toUpperCase();
 }
 
-function read32(bytes, offset) {
+function read32BE(bytes, offset = 0) {
     return (
         bytes[offset] * 0x1000000 +
         bytes[offset + 1] * 0x10000 +
@@ -64,47 +79,67 @@ function read32(bytes, offset) {
     );
 }
 
-// ==========================================
-// USB DIAGNOSTICS
-// ==========================================
+// =========================================
+// USB SUPPORT
+// =========================================
 
-function showUsbDiagnostics() {
-    if (!device || !device.configuration) {
-        if ($("usb-details")) {
-            $("usb-details").textContent =
-                "No USB configuration available.";
+function checkUSB() {
+    if (!navigator.usb) {
+        if ($("usb-support")) {
+            $("usb-support").textContent =
+                "WebUSB unavailable. Use Chrome or Edge over HTTPS.";
         }
-        return;
+
+        log("ERROR: WebUSB unavailable.");
+        return false;
     }
+
+    if ($("usb-support")) {
+        $("usb-support").textContent =
+            "WebUSB detected. TI-84 Plus CE supported.";
+    }
+
+    log("WebUSB detected.");
+    return true;
+}
+
+// =========================================
+// USB DEVICE INFORMATION
+// =========================================
+
+function showDeviceInformation() {
+    if (!device) return;
 
     const lines = [];
 
-    lines.push("Product: " + device.productName);
-    lines.push("Vendor ID: 0x" +
-        device.vendorId.toString(16).toUpperCase());
-    lines.push("Product ID: 0x" +
-        device.productId.toString(16).toUpperCase());
+    lines.push("DEVICE INFORMATION");
+    lines.push("------------------");
+    lines.push("Product: " + (device.productName || "Unknown"));
+    lines.push("Manufacturer: " + (device.manufacturerName || "Unknown"));
+    lines.push("Vendor ID: 0x" + device.vendorId.toString(16).toUpperCase());
+    lines.push("Product ID: 0x" + device.productId.toString(16).toUpperCase());
+    lines.push("Opened: " + device.opened);
 
-    lines.push("");
-    lines.push("Configuration: " +
-        device.configuration.configurationValue);
-
-    for (const iface of device.configuration.interfaces) {
+    if (device.configuration) {
         lines.push("");
-        lines.push("Interface: " + iface.interfaceNumber);
-        lines.push("Claimed: " + iface.claimed);
+        lines.push("CONFIGURATION");
 
-        for (const alt of iface.alternates) {
-            lines.push("Alternate setting: " +
-                alt.alternateSetting);
+        for (const iface of device.configuration.interfaces) {
+            lines.push("");
+            lines.push("Interface: " + iface.interfaceNumber);
+            lines.push("Claimed: " + iface.claimed);
 
-            for (const ep of alt.endpoints) {
-                lines.push(
-                    "Endpoint " + ep.endpointNumber +
-                    " | " + ep.direction +
-                    " | " + ep.type +
-                    " | " + ep.packetSize + " bytes"
-                );
+            for (const alt of iface.alternates) {
+                lines.push("Alternate setting: " + alt.alternateSetting);
+
+                for (const endpoint of alt.endpoints) {
+                    lines.push(
+                        "Endpoint " + endpoint.endpointNumber +
+                        " | " + endpoint.direction +
+                        " | " + endpoint.type +
+                        " | Max packet: " + endpoint.packetSize
+                    );
+                }
             }
         }
     }
@@ -114,35 +149,155 @@ function showUsbDiagnostics() {
     }
 }
 
-// ==========================================
-// USB RAW PACKETS
-// ==========================================
+// =========================================
+// FIND USB ENDPOINTS
+// =========================================
 
-async function sendRawPacket(bytes) {
-    if (!device || !device.opened) {
-        throw new Error("USB device is not open.");
+function findBulkEndpoints() {
+    if (!device || !device.configuration) {
+        throw new Error("USB configuration unavailable.");
     }
 
-    const result = await device.transferOut(2, bytes);
+    const iface = device.configuration.interfaces.find(
+        item => item.interfaceNumber === CONFIG.interfaceNumber
+    );
 
-    if (result.status !== "ok") {
+    if (!iface) {
         throw new Error(
-            "USB send failed: " + result.status
+            "USB interface " + CONFIG.interfaceNumber + " not found."
         );
     }
 
-    log("USB OUT: " + hex(bytes));
-}
+    const alternate = iface.alternates.find(alt =>
+        alt.endpoints.some(ep => ep.type === "bulk")
+    );
 
-async function receiveRawPacket() {
-    if (!device || !device.opened) {
-        throw new Error("USB device is not open.");
+    if (!alternate) {
+        throw new Error("No bulk USB endpoints found.");
     }
 
-    const result = await device.transferIn(1, 64);
+    if (alternate.alternateSetting !== iface.alternate.alternateSetting) {
+        throw new Error(
+            "The required USB alternate setting is not active."
+        );
+    }
 
-    if (result.status !== "ok" || !result.data) {
-        throw new Error("USB receive failed.");
+    const input = alternate.endpoints.find(
+        ep => ep.type === "bulk" && ep.direction === "in"
+    );
+
+    const output = alternate.endpoints.find(
+        ep => ep.type === "bulk" && ep.direction === "out"
+    );
+
+    if (!input || !output) {
+        throw new Error(
+            "Could not find both bulk IN and bulk OUT endpoints."
+        );
+    }
+
+    usbEndpoints.input = input;
+    usbEndpoints.output = output;
+
+    log("Bulk IN endpoint: " + input.endpointNumber);
+    log("Bulk OUT endpoint: " + output.endpointNumber);
+    log("IN packet size: " + input.packetSize);
+    log("OUT packet size: " + output.packetSize);
+}
+
+// =========================================
+// CLAIM INTERFACE
+// =========================================
+
+async function prepareUSB() {
+    if (!device.opened) {
+        await device.open();
+    }
+
+    if (!device.configuration) {
+        await device.selectConfiguration(1);
+    }
+
+    showDeviceInformation();
+
+    if (!interfaceClaimed) {
+        await device.claimInterface(CONFIG.interfaceNumber);
+        interfaceClaimed = true;
+        log("USB interface " + CONFIG.interfaceNumber + " claimed.");
+    }
+
+    findBulkEndpoints();
+
+    usbConnected = true;
+
+    if ($("usb-name")) {
+        $("usb-name").textContent =
+            device.productName || "TI-84 Plus CE";
+    }
+
+    if ($("disconnect-usb")) {
+        $("disconnect-usb").disabled = false;
+    }
+
+    setUSBStatus("USB connected.");
+    showDeviceInformation();
+}
+
+// =========================================
+// USB SEND
+// =========================================
+
+async function usbSend(bytes) {
+    if (!device || !device.opened || !usbConnected) {
+        throw new Error("Calculator is not connected.");
+    }
+
+    if (!usbEndpoints.output) {
+        throw new Error("Bulk OUT endpoint unavailable.");
+    }
+
+    const result = await device.transferOut(
+        usbEndpoints.output.endpointNumber,
+        bytes
+    );
+
+    log("USB OUT status: " + result.status);
+
+    if (result.status !== "ok") {
+        throw new Error("USB OUT failed: " + result.status);
+    }
+
+    log("USB OUT bytes: " + toHex(bytes));
+
+    return result;
+}
+
+// =========================================
+// USB RECEIVE
+// =========================================
+
+async function usbReceive(length = 64) {
+    if (!device || !device.opened || !usbConnected) {
+        throw new Error("Calculator is not connected.");
+    }
+
+    if (!usbEndpoints.input) {
+        throw new Error("Bulk IN endpoint unavailable.");
+    }
+
+    const result = await device.transferIn(
+        usbEndpoints.input.endpointNumber,
+        length
+    );
+
+    log("USB IN status: " + result.status);
+
+    if (result.status !== "ok") {
+        throw new Error("USB IN failed: " + result.status);
+    }
+
+    if (!result.data) {
+        throw new Error("USB returned no data buffer.");
     }
 
     const bytes = new Uint8Array(
@@ -151,175 +306,181 @@ async function receiveRawPacket() {
         result.data.byteLength
     );
 
-    if (bytes.length < 5) {
-        throw new Error("USB packet is too short.");
+    lastUSBResponse = bytes;
+
+    log("USB RAW RESPONSE (" + bytes.length + " bytes):");
+    log(toHex(bytes));
+
+    if (bytes.length >= 4) {
+        log("First four bytes interpreted as length: " +
+            read32BE(bytes));
     }
 
-    const declaredLength = read32(bytes, 0);
-    const packetType = bytes[4];
-
-    if (bytes.length < declaredLength + 5) {
-        throw new Error(
-            "Incomplete USB packet. Expected " +
-            (declaredLength + 5) +
-            " bytes, received " + bytes.length
-        );
-    }
-
-    log("USB IN: " + hex(bytes));
-
-    return {
-        bytes,
-        length: declaredLength,
-        type: packetType,
-        payload: bytes.slice(5, 5 + declaredLength)
-    };
+    return bytes;
 }
 
-// ==========================================
+// =========================================
 // BUFFER NEGOTIATION
-// ==========================================
+// =========================================
 
 async function negotiateBuffer() {
     log("Starting buffer negotiation...");
 
-    const request = new Uint8Array([
-        0x00, 0x00, 0x00, 0x04,
-        0x01, 0x00, 0x00, 0x04, 0x00
-    ]);
+    bufferNegotiationAttempted = true;
 
-    log("Sending buffer request: " + hex(request));
+    log("Sending buffer request:");
+    log(toHex(CONFIG.bufferRequest));
 
-    await sendRawPacket(request);
+    await usbSend(CONFIG.bufferRequest);
 
     log("Waiting for calculator response...");
 
-    const response = await receiveRawPacket();
+    try {
+        const response = await usbReceive(64);
 
-    if (response.type !== 2 || response.length !== 4) {
-        throw new Error(
-            "Unexpected buffer response. Type: " +
-            response.type +
-            ", length: " + response.length
+        if (response.length === 0) {
+            log("No response bytes received.");
+            setUSBStatus("Connected; no buffer response.");
+            return;
+        }
+
+        log(
+            "Received " + response.length +
+            " response bytes. Raw packet saved for inspection."
+        );
+
+        if (response.length < 9) {
+            log(
+                "SHORT RESPONSE: This may be a partial or short USB packet. " +
+                "Not treating it as a confirmed protocol response."
+            );
+
+            setUSBStatus(
+                "USB connected; short response received."
+            );
+
+            return;
+        }
+
+        log(
+            "Response captured. Protocol interpretation still needs verification."
+        );
+
+        setUSBStatus(
+            "USB connected; response captured."
+        );
+
+    } catch (error) {
+        log("BUFFER RESPONSE ERROR: " + error.message);
+
+        setUSBStatus(
+            "USB connected; response read needs investigation."
         );
     }
-
-    bufferSize = read32(response.payload, 0);
-
-    if (!bufferSize || bufferSize > 65536) {
-        throw new Error(
-            "Invalid buffer size: " + bufferSize
-        );
-    }
-
-    log("Buffer negotiation successful.");
-    log("Allocated buffer: " + bufferSize + " bytes.");
-
-    return bufferSize;
 }
 
-// ==========================================
-// CONNECT USB
-// ==========================================
+// =========================================
+// CONNECT
+// =========================================
 
-async function connectUsb() {
-    if (!navigator.usb) {
-        setUsbStatus("WebUSB unavailable.");
-        log("ERROR: WebUSB is not supported by this browser.");
-        return;
-    }
+async function connectUSB(selectedDevice = null) {
+    if (!checkUSB()) return;
 
     try {
         if (device && device.opened) {
-            await disconnectUsb();
+            await disconnectUSB();
         }
 
-        setUsbStatus("Waiting for calculator...");
-        log("Opening TI-84 Plus CE USB selector...");
+        setUSBStatus("Opening calculator connection...");
 
-        device = await navigator.usb.requestDevice({
-            filters: [{
-                vendorId: 0x0451,
-                productId: 0xE008
-            }]
-        });
+        if (selectedDevice) {
+            device = selectedDevice;
+        } else {
+            log("Opening TI-84 Plus CE USB selector...");
 
-        log("Selected: " +
-            (device.productName || "TI-84 Plus CE"));
-
-        await device.open();
-        log("USB device opened.");
-
-        if (!device.configuration) {
-            await device.selectConfiguration(1);
-            log("USB configuration selected.");
+            device = await navigator.usb.requestDevice({
+                filters: [{
+                    vendorId: CONFIG.vendorId,
+                    productId: CONFIG.productId
+                }]
+            });
         }
 
-        showUsbDiagnostics();
+        log("Selected: " + (device.productName || "TI calculator"));
 
-        await device.claimInterface(0);
-        interfaceClaimed = true;
+        await prepareUSB();
 
-        log("USB interface 0 claimed.");
+        log("USB device opened and interface ready.");
 
-        if ($("usb-name")) {
-            $("usb-name").textContent =
-                device.productName || "TI-84 Plus CE";
-        }
-
-        connected = true;
-
-        if ($("disconnect-usb")) {
-            $("disconnect-usb").disabled = false;
-        }
-
-        setUsbStatus("USB connected. Negotiating buffer...");
-
-        showUsbDiagnostics();
-
-        const size = await negotiateBuffer();
-
-        setUsbStatus(
-            "USB connected. Buffer: " + size + " bytes."
-        );
-
-        log("USB connection and buffer negotiation completed.");
-
-        log(
-            "Page transfer is not enabled yet; " +
-            "the remaining TI protocol must be implemented."
-        );
+        await negotiateBuffer();
 
     } catch (error) {
         log("USB CONNECTION ERROR: " + error.message);
 
-        setUsbStatus("Connection failed: " + error.message);
+        setUSBStatus("Connection error: " + error.message);
 
-        await disconnectUsb();
+        if (device && device.opened) {
+            log("Keeping the device open if possible for diagnostics.");
+        }
     }
 }
 
-// ==========================================
-// DISCONNECT USB
-// ==========================================
+// =========================================
+// RECONNECT REMEMBERED DEVICE
+// =========================================
 
-async function disconnectUsb() {
+async function reconnectRememberedDevice() {
+    if (!navigator.usb) return;
+
     try {
-        if (device && device.opened) {
-            if (interfaceClaimed) {
-                await device.releaseInterface(0);
-                interfaceClaimed = false;
-            }
+        const devices = await navigator.usb.getDevices();
 
-            await device.close();
+        const calculator = devices.find(item =>
+            item.vendorId === CONFIG.vendorId &&
+            item.productId === CONFIG.productId
+        );
+
+        if (calculator) {
+            log("Previously authorized calculator detected.");
+            await connectUSB(calculator);
+        } else {
+            log("No previously authorized calculator found.");
+            log("Click Connect calculator to choose a device.");
         }
     } catch (error) {
-        log("USB disconnect note: " + error.message);
+        log("AUTO-RECONNECT NOTE: " + error.message);
     }
+}
+
+// =========================================
+// DISCONNECT
+// =========================================
+
+async function disconnectUSB() {
+    const oldDevice = device;
+
+    usbConnected = false;
+    interfaceClaimed = false;
+    bufferNegotiationAttempted = false;
+    usbEndpoints = { input: null, output: null };
 
     device = null;
-    connected = false;
-    bufferSize = 0;
+
+    try {
+        if (oldDevice && oldDevice.opened) {
+            if (oldDevice.configuration) {
+                try {
+                    await oldDevice.releaseInterface(
+                        CONFIG.interfaceNumber
+                    );
+                } catch {}
+            }
+
+            await oldDevice.close();
+        }
+    } catch (error) {
+        log("Disconnect note: " + error.message);
+    }
 
     if ($("usb-name")) {
         $("usb-name").textContent = "—";
@@ -333,14 +494,50 @@ async function disconnectUsb() {
         $("usb-details").textContent = "No device selected.";
     }
 
-    setUsbStatus("Not connected.");
+    setUSBStatus("Not connected.");
 
     log("USB disconnected.");
 }
 
-// ==========================================
+// =========================================
+// USB HOT-PLUG EVENTS
+// =========================================
+
+if (navigator.usb) {
+    navigator.usb.addEventListener("disconnect", event => {
+        if (device && event.device === device) {
+            log("Calculator USB cable disconnected.");
+            device = null;
+            usbConnected = false;
+            interfaceClaimed = false;
+            usbEndpoints = { input: null, output: null };
+
+            setUSBStatus("Calculator disconnected.");
+
+            if ($("usb-name")) {
+                $("usb-name").textContent = "—";
+            }
+
+            if ($("disconnect-usb")) {
+                $("disconnect-usb").disabled = true;
+            }
+        }
+    });
+
+    navigator.usb.addEventListener("connect", event => {
+        if (
+            event.device.vendorId === CONFIG.vendorId &&
+            event.device.productId === CONFIG.productId
+        ) {
+            log("TI-84 Plus CE USB device detected.");
+            log("Click Connect calculator to establish the session.");
+        }
+    });
+}
+
+// =========================================
 // RELAY CONFIGURATION
-// ==========================================
+// =========================================
 
 function loadRelay() {
     let saved = "";
@@ -350,7 +547,7 @@ function loadRelay() {
     } catch {}
 
     if ($("relay-url")) {
-        $("relay-url").value = saved || DEFAULT_RELAY;
+        $("relay-url").value = saved || CONFIG.relay;
     }
 
     if ($("relay-status")) {
@@ -361,37 +558,36 @@ function loadRelay() {
 }
 
 function saveRelay() {
-    const input = $("relay-url");
+    const value = $("relay-url")?.value.trim();
 
-    if (!input) return;
-
-    const value = input.value.trim();
+    if (!value) {
+        log("RELAY ERROR: Enter a service URL.");
+        return;
+    }
 
     try {
-        const parsed = new URL(value);
+        const url = new URL(value);
 
-        if (parsed.protocol !== "https:") {
+        if (url.protocol !== "https:") {
             throw new Error("HTTPS is required.");
         }
 
-        localStorage.setItem("calcbrowser_relay", value);
+        localStorage.setItem("calcbrowser_relay", url.href);
 
         $("relay-status").textContent =
-            "Service URL configured: " + value;
+            "Service URL configured: " + url.href;
 
         log("Page-conversion service configured.");
 
     } catch (error) {
-        $("relay-status").textContent =
-            "Invalid service URL.";
-
+        $("relay-status").textContent = "Invalid service URL.";
         log("RELAY ERROR: " + error.message);
     }
 }
 
-// ==========================================
-// PAGE PACKET PREVIEW
-// ==========================================
+// =========================================
+// PAGE PACKET
+// =========================================
 
 function makePagePacket(page) {
     const title = (page.title || "Untitled")
@@ -420,16 +616,12 @@ function makePagePacket(page) {
         $("packet").value = packet;
     }
 
-    if ($("copy-packet")) {
-        $("copy-packet").disabled = false;
-    }
-
     return packet;
 }
 
-// ==========================================
-// FETCH WEBPAGE
-// ==========================================
+// =========================================
+// FETCH PAGE
+// =========================================
 
 async function fetchPage(url) {
     const relay = $("relay-url")?.value.trim();
@@ -441,11 +633,9 @@ async function fetchPage(url) {
 
     try {
         const relayURL = new URL(relay);
-
         relayURL.searchParams.set("url", url);
 
         setPageStatus("Fetching page...");
-
         log("Fetching: " + url);
 
         const response = await fetch(relayURL.href);
@@ -489,39 +679,32 @@ async function fetchPage(url) {
 
         makePagePacket(currentPage);
 
-        if ($("copy-page")) {
-            $("copy-page").disabled = false;
-        }
-
-        if ($("download-page")) {
-            $("download-page").disabled = false;
-        }
+        if ($("copy-page")) $("copy-page").disabled = false;
+        if ($("download-page")) $("download-page").disabled = false;
+        if ($("copy-packet")) $("copy-packet").disabled = false;
 
         setPageStatus("Page loaded successfully.");
 
         log("Page title: " + currentPage.title);
         log("Received " + currentPage.text.length + " characters.");
+        log("Packet preview generated.");
 
     } catch (error) {
         setPageStatus("Page loading failed.");
-
         log("PAGE ERROR: " + error.message);
     }
 }
 
-// ==========================================
-// SEARCH / OPEN
-// ==========================================
+// =========================================
+// SEARCH
+// =========================================
 
 function getSearchURL(query) {
     try {
-        const parsed = new URL(query);
+        const url = new URL(query);
 
-        if (
-            parsed.protocol === "https:" ||
-            parsed.protocol === "http:"
-        ) {
-            return parsed.href;
+        if (url.protocol === "https:" || url.protocol === "http:") {
+            return url.href;
         }
     } catch {}
 
@@ -529,9 +712,9 @@ function getSearchURL(query) {
         encodeURIComponent(query);
 }
 
-// ==========================================
-// COPY / DOWNLOAD
-// ==========================================
+// =========================================
+// COPY AND DOWNLOAD
+// =========================================
 
 async function copyText(value, label) {
     try {
@@ -559,25 +742,40 @@ function downloadText(filename, content) {
     log("Download started: " + filename);
 }
 
-// ==========================================
-// INTERFACE SETUP
-// ==========================================
+// =========================================
+// UI SETUP
+// =========================================
 
 function setup() {
-    $("connect-usb")?.addEventListener(
-        "click",
-        connectUsb
-    );
+    $("connect-usb")?.addEventListener("click", () => {
+        connectUSB();
+    });
 
-    $("disconnect-usb")?.addEventListener(
-        "click",
-        disconnectUsb
-    );
+    $("disconnect-usb")?.addEventListener("click", () => {
+        disconnectUSB();
+    });
 
-    $("save-relay")?.addEventListener(
-        "click",
-        saveRelay
-    );
+    // Add a reconnect button without changing index.html.
+    const connectButton = $("connect-usb");
+
+    if (connectButton && ! $("reconnect-usb")) {
+        const reconnectButton = document.createElement("button");
+
+        reconnectButton.id = "reconnect-usb";
+        reconnectButton.type = "button";
+        reconnectButton.textContent = "Reconnect remembered calculator";
+
+        reconnectButton.addEventListener("click", () => {
+            reconnectRememberedDevice();
+        });
+
+        connectButton.insertAdjacentElement(
+            "afterend",
+            reconnectButton
+        );
+    }
+
+    $("save-relay")?.addEventListener("click", saveRelay);
 
     $("search-form")?.addEventListener("submit", event => {
         event.preventDefault();
@@ -594,17 +792,11 @@ function setup() {
     });
 
     $("copy-page")?.addEventListener("click", () => {
-        copyText(
-            $("page-text")?.value || "",
-            "Page text"
-        );
+        copyText($("page-text")?.value || "", "Page text");
     });
 
     $("copy-packet")?.addEventListener("click", () => {
-        copyText(
-            $("packet")?.value || "",
-            "Calculator packet"
-        );
+        copyText($("packet")?.value || "", "Packet");
     });
 
     $("download-page")?.addEventListener("click", () => {
@@ -615,27 +807,30 @@ function setup() {
     });
 
     $("clear-log")?.addEventListener("click", () => {
-        if ($("log")) {
-            $("log").textContent = "";
-        }
+        if ($("log")) $("log").textContent = "";
     });
 
-    if ($("usb-support")) {
-        $("usb-support").textContent = navigator.usb
-            ? "WebUSB detected. TI-84 Plus CE supported device filter ready."
-            : "WebUSB unavailable. Use a supported Chromium browser.";
+    if ($("disconnect-usb")) {
+        $("disconnect-usb").disabled = true;
     }
 
+    if ($("copy-page")) $("copy-page").disabled = true;
+    if ($("copy-packet")) $("copy-packet").disabled = true;
+    if ($("download-page")) $("download-page").disabled = true;
+
     loadRelay();
+    checkUSB();
 
     log("CALCBROWSER HOST ready.");
     log("USB mode: WebUSB.");
     log("Waiting for calculator connection.");
+
+    reconnectRememberedDevice();
 }
 
-// ==========================================
+// =========================================
 // START
-// ==========================================
+// =========================================
 
 if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", setup);
