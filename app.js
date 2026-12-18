@@ -95,7 +95,7 @@ function checkUSB() {
 
     if ($("usb-support")) {
         $("usb-support").textContent =
-            "WebUSB detected. TI-84 Plus CE supported.";
+            "WebUSB detected. TI-84 Plus CE detected by browser.";
     }
 
     log("WebUSB detected.");
@@ -272,7 +272,7 @@ async function usbSend(bytes) {
 }
 
 // =========================================
-// USB RECEIVE — WITH 5 SECOND TIMEOUT
+// USB RECEIVE — 5 SECOND TIMEOUT
 // =========================================
 
 async function usbReceive(length = 64) {
@@ -342,7 +342,7 @@ async function usbReceive(length = 64) {
 
         if (error.message.includes("timed out")) {
             log("The timed-out USB read may still be pending in the browser.");
-            log("Do not immediately retry. Disconnect the calculator, reconnect it, and try again.");
+            log("Disconnect and reconnect the calculator before trying again.");
         }
 
         throw error;
@@ -385,10 +385,7 @@ async function negotiateBuffer() {
                 "Not treating it as a confirmed protocol response."
             );
 
-            setUSBStatus(
-                "USB connected; short response received."
-            );
-
+            setUSBStatus("USB connected; short response received.");
             return;
         }
 
@@ -396,16 +393,11 @@ async function negotiateBuffer() {
             "Response captured. Protocol interpretation still needs verification."
         );
 
-        setUSBStatus(
-            "USB connected; response captured."
-        );
+        setUSBStatus("USB connected; response captured.");
 
     } catch (error) {
         log("BUFFER RESPONSE ERROR: " + error.message);
-
-        setUSBStatus(
-            "USB connected; response read needs investigation."
-        );
+        setUSBStatus("USB connected; response read needs investigation.");
     }
 }
 
@@ -413,28 +405,26 @@ async function negotiateBuffer() {
 // CONNECT
 // =========================================
 
-async function connectUSB(selectedDevice = null) {
+async function connectUSB() {
     if (!checkUSB()) return;
 
     try {
         if (device && device.opened) {
-            await disconnectUSB();
+            log("A USB device is already open.");
+            log("Disconnect it before connecting again.");
+            return;
         }
 
         setUSBStatus("Opening calculator connection...");
 
-        if (selectedDevice) {
-            device = selectedDevice;
-        } else {
-            log("Opening TI-84 Plus CE USB selector...");
+        log("Opening TI-84 Plus CE USB selector...");
 
-            device = await navigator.usb.requestDevice({
-                filters: [{
-                    vendorId: CONFIG.vendorId,
-                    productId: CONFIG.productId
-                }]
-            });
-        }
+        device = await navigator.usb.requestDevice({
+            filters: [{
+                vendorId: CONFIG.vendorId,
+                productId: CONFIG.productId
+            }]
+        });
 
         log("Selected: " + (device.productName || "TI calculator"));
 
@@ -450,35 +440,8 @@ async function connectUSB(selectedDevice = null) {
         setUSBStatus("Connection error: " + error.message);
 
         if (device && device.opened) {
-            log("Keeping the device open if possible for diagnostics.");
+            log("Device remains open if possible. Use Disconnect before retrying.");
         }
-    }
-}
-
-// =========================================
-// RECONNECT REMEMBERED DEVICE
-// =========================================
-
-async function reconnectRememberedDevice() {
-    if (!navigator.usb) return;
-
-    try {
-        const devices = await navigator.usb.getDevices();
-
-        const calculator = devices.find(item =>
-            item.vendorId === CONFIG.vendorId &&
-            item.productId === CONFIG.productId
-        );
-
-        if (calculator) {
-            log("Previously authorized calculator detected.");
-            await connectUSB(calculator);
-        } else {
-            log("No previously authorized calculator found.");
-            log("Click Connect calculator to choose a device.");
-        }
-    } catch (error) {
-        log("AUTO-RECONNECT NOTE: " + error.message);
     }
 }
 
@@ -492,7 +455,10 @@ async function disconnectUSB() {
     usbConnected = false;
     interfaceClaimed = false;
     bufferNegotiationAttempted = false;
-    usbEndpoints = { input: null, output: null };
+    usbEndpoints = {
+        input: null,
+        output: null
+    };
 
     device = null;
 
@@ -503,7 +469,9 @@ async function disconnectUSB() {
                     await oldDevice.releaseInterface(
                         CONFIG.interfaceNumber
                     );
-                } catch {}
+                } catch (error) {
+                    log("Release interface note: " + error.message);
+                }
             }
 
             await oldDevice.close();
@@ -541,7 +509,11 @@ if (navigator.usb) {
             device = null;
             usbConnected = false;
             interfaceClaimed = false;
-            usbEndpoints = { input: null, output: null };
+
+            usbEndpoints = {
+                input: null,
+                output: null
+            };
 
             setUSBStatus("Calculator disconnected.");
 
@@ -561,7 +533,7 @@ if (navigator.usb) {
             event.device.productId === CONFIG.productId
         ) {
             log("TI-84 Plus CE USB device detected.");
-            log("Click Connect calculator to establish the session.");
+            log("Press Connect calculator to establish the session.");
         }
     });
 }
@@ -786,25 +758,6 @@ function setup() {
         disconnectUSB();
     });
 
-    const connectButton = $("connect-usb");
-
-    if (connectButton && !$("reconnect-usb")) {
-        const reconnectButton = document.createElement("button");
-
-        reconnectButton.id = "reconnect-usb";
-        reconnectButton.type = "button";
-        reconnectButton.textContent = "Reconnect remembered calculator";
-
-        reconnectButton.addEventListener("click", () => {
-            reconnectRememberedDevice();
-        });
-
-        connectButton.insertAdjacentElement(
-            "afterend",
-            reconnectButton
-        );
-    }
-
     $("save-relay")?.addEventListener("click", saveRelay);
 
     $("search-form")?.addEventListener("submit", event => {
@@ -853,9 +806,8 @@ function setup() {
 
     log("CALCBROWSER HOST ready.");
     log("USB mode: WebUSB.");
+    log("Automatic reconnect disabled.");
     log("Waiting for calculator connection.");
-
-    reconnectRememberedDevice();
 }
 
 // =========================================
